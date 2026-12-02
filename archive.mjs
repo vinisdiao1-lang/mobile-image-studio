@@ -29,17 +29,23 @@ db.exec(`
 if (!db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='recipe'").get()) {
   db.exec('ALTER TABLE tasks ADD COLUMN recipe TEXT');
 }
+if (!db.prepare("SELECT 1 FROM pragma_table_info('tasks') WHERE name='archive_errors'").get()) {
+  db.exec("ALTER TABLE tasks ADD COLUMN archive_errors TEXT NOT NULL DEFAULT '{}'");
+}
 
 export function ownerFor(key) {
   return createHash('sha256').update(key).digest('hex');
 }
 
-const findTask = db.prepare('SELECT record, provider, prompt, settings, status, sources, error, recipe IS NOT NULL AS repeatable FROM tasks WHERE owner=? AND record=?');
+const findTask = db.prepare('SELECT record, provider, prompt, settings, status, sources, error, created, archive_errors, recipe IS NOT NULL AS repeatable FROM tasks WHERE owner=? AND record=?');
 const insertTask = db.prepare('INSERT OR IGNORE INTO tasks (owner, record, provider, prompt, settings, status, created, recipe) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
 const updateTask = db.prepare('UPDATE tasks SET provider = coalesce(?, provider), status = ?, sources = ?, error = ? WHERE owner = ? AND record = ?');
 const imagePositions = db.prepare('SELECT position FROM images WHERE owner = ? AND record = ? ORDER BY position');
 const archiveJobs = new Set();
 const retryAfter = new Map();
+const sourceLifetime = 3 * 60 * 60 * 1000;
+const freshArchiveJobs = 3;
+let recoveringOldRecord = false;
 const maxImage = 16 * 1024 * 1024;
 const maxStorage = 8 * 1024 * 1024 * 1024;
 const storageBytes = db.prepare('SELECT (page_count - freelist_count) * page_size AS bytes FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()');
@@ -51,6 +57,13 @@ for (const [address, prefix] of [
   ['224.0.0.0', 3],
 ]) blocked.addSubnet(address, prefix);
 
+class ArchiveError extends Error {
+  constructor(code) {
+    super(code);
+    this.code = code;
+  }
+}
+
 function imageMime(bytes) {
   const hex = bytes.subarray(0, 12).toString('hex');
   if (hex.startsWith('89504e470d0a1a0a')) return 'image/png';
@@ -58,13 +71,13 @@ function imageMime(bytes) {
   if (hex.startsWith('474946383761') || hex.startsWith('474946383961')) return 'image/gif';
   if (hex.startsWith('52494646') && hex.endsWith('57454250')) return 'image/webp';
   if (['ftypavif', 'ftypavis'].includes(bytes.toString('ascii', 4, 12))) return 'image/avif';
-  throw new Error('Unrecognized image format');
+  throw new ArchiveError('format');
 }
 
 async function downloadImage(value, signal, redirects = 0) {
   const url = new URL(value);
   if (url.protocol !== 'https:' || url.username || url.password || (url.port && url.port !== '443') || redirects > 3) {
-    throw new Error('Unsupported image URL');
+    throw new ArchiveError('format');
   }
   const { address } = await lookup(url.hostname, { family: 4 });
   if (blocked.check(address)) throw new Error('Non-public image destination');
@@ -79,15 +92,20 @@ async function downloadImage(value, signal, redirects = 0) {
           response.destroy();
           return resolveDownload(await downloadImage(new URL(response.headers.location, url), signal, redirects + 1));
         }
-        if (response.statusCode !== 200 || Number(response.headers['content-length']) > maxImage) {
+        if (response.statusCode !== 200) {
           response.destroy();
-          throw new Error('Image unavailable or oversized');
+          if ([404, 410].includes(response.statusCode)) throw new ArchiveError('missing');
+          throw new Error('Image source unavailable');
+        }
+        if (Number(response.headers['content-length']) > maxImage) {
+          response.destroy();
+          throw new ArchiveError('size');
         }
         const chunks = [];
         let length = 0;
         for await (const chunk of response) {
           length += chunk.length;
-          if (length > maxImage) throw new Error('Image oversized');
+          if (length > maxImage) throw new ArchiveError('size');
           chunks.push(chunk);
         }
         const bytes = Buffer.concat(chunks);
@@ -96,38 +114,75 @@ async function downloadImage(value, signal, redirects = 0) {
         reject(error);
       }
     });
+    req.setTimeout(8000, () => req.destroy(new Error('Image source stopped responding')));
     req.on('error', reject);
     req.end();
   });
 }
 
+async function copyImage(url, old) {
+  const source = new URL(url);
+  let direct;
+  if (source.hostname === 'cdn.xinbao-ai.cn' && source.pathname === '/proxy/image') {
+    const embedded = source.searchParams.get('url');
+    if (embedded && URL.canParse(embedded)) {
+      const candidate = new URL(embedded);
+      if (candidate.protocol === 'https:' && candidate.hostname === 'image.imagesave.cn') direct = candidate;
+    }
+  }
+  if (direct) {
+    try {
+      return await downloadImage(direct, AbortSignal.timeout(45000));
+    } catch (error) {
+      if (old && error instanceof ArchiveError && error.code === 'missing') throw error;
+    }
+  }
+  return downloadImage(source, AbortSignal.timeout(45000));
+}
+
 function enqueue(owner, row) {
   const job = owner + row.record;
-  if (archiveJobs.has(job) || archiveJobs.size >= 3 || (retryAfter.get(job) || 0) > Date.now()) return;
-  const urls = JSON.parse(row.sources);
-  if (!urls.length) return;
+  const now = Date.now();
+  const old = row.created < now - sourceLifetime;
+  if (archiveJobs.has(job) || (retryAfter.get(job) || 0) > now) return;
+  if (old ? recoveringOldRecord : archiveJobs.size - Number(recoveringOldRecord) >= freshArchiveJobs) return;
+  const errors = JSON.parse(row.archive_errors);
+  const saved = new Set(imagePositions.all(owner, row.record).map(({ position }) => position));
+  const pending = JSON.parse(row.sources).map((url, position) => ({ url, position }))
+    .filter(({ position }) => !saved.has(position) && !errors[position]);
+  if (!pending.length) return;
+  if (old) recoveringOldRecord = true;
   archiveJobs.add(job);
   void (async () => {
+    let retry = false;
     try {
-      for (const [position, url] of urls.entries()) {
+      for (const { position, url } of pending) {
         if (!findTask.get(owner, row.record)) return;
-        if (db.prepare('SELECT 1 FROM images WHERE owner=? AND record=? AND position=?').get(owner, row.record, position)) continue;
-        const image = await downloadImage(url, AbortSignal.timeout(12000));
-        if (!findTask.get(owner, row.record)) return;
-        const size = storageBytes.get().bytes;
-        if (size + image.bytes.length > maxStorage) throw new Error('Image storage is full');
-        db.prepare('INSERT OR IGNORE INTO images VALUES (?, ?, ?, ?, ?)').run(owner, row.record, position, image.mime, image.bytes);
+        try {
+          const image = await copyImage(url, old);
+          if (!findTask.get(owner, row.record)) return;
+          if (storageBytes.get().bytes + image.bytes.length > maxStorage) throw new Error('Image storage is full');
+          db.prepare('INSERT OR IGNORE INTO images VALUES (?, ?, ?, ?, ?)').run(owner, row.record, position, image.mime, image.bytes);
+        } catch (error) {
+          if (error instanceof ArchiveError) errors[position] = error.code;
+          else retry = true;
+        }
       }
-      db.prepare("UPDATE tasks SET sources='[]' WHERE owner=? AND record=?").run(owner, row.record);
-      retryAfter.delete(job);
-    } catch {
-      const until = Date.now() + 60_000;
-      retryAfter.set(job, until);
-      setTimeout(() => { if (retryAfter.get(job) === until) retryAfter.delete(job); }, 60_000).unref();
+      const sources = !retry && !Object.keys(errors).length ? '[]' : row.sources;
+      db.prepare('UPDATE tasks SET sources=?, archive_errors=? WHERE owner=? AND record=? AND sources=?')
+        .run(sources, JSON.stringify(errors), owner, row.record, row.sources);
     } finally {
+      if (retry && findTask.get(owner, row.record)?.sources === row.sources) {
+        const wait = old ? 15 * 60_000 : 20_000;
+        const until = Date.now() + wait;
+        retryAfter.set(job, until);
+        setTimeout(() => { if (retryAfter.get(job) === until) retryAfter.delete(job); }, wait).unref();
+      }
       archiveJobs.delete(job);
+      if (old) recoveringOldRecord = false;
+      setImmediate(queueArchive).unref();
     }
-  })();
+  })().catch(() => {});
 }
 
 export function readRecord(owner, record) {
@@ -135,23 +190,55 @@ export function readRecord(owner, record) {
   if (!row) return null;
   const positions = new Set(imagePositions.all(owner, record).map((image) => image.position));
   const sources = JSON.parse(row.sources);
+  const archiveErrors = JSON.parse(row.archive_errors);
   const savedImage = (position) => 'history-image/' + record + '/' + position;
   const images = sources.length
     ? sources.map((url, position) => positions.has(position) ? savedImage(position) : url)
     : [...positions].map(savedImage);
-  if (row.status === 'succeeded' && sources.length) enqueue(owner, row);
+  const saving = sources.some((_, position) => !positions.has(position) && !archiveErrors[position]);
   return { record, id: row.provider, prompt: row.prompt, settings: row.settings, status: row.status,
-    images, saving: Boolean(sources.length), error: row.error, repeatable: Boolean(row.repeatable) };
+    images, saving, archiveErrors, error: row.error, repeatable: Boolean(row.repeatable) };
 }
 
 export function readRecipe(owner, record) {
   const row = db.prepare("SELECT recipe FROM tasks WHERE owner=? AND record=? AND status='succeeded'").get(owner, record);
   return row?.recipe ? JSON.parse(row.recipe) : null;
 }
-setInterval(() => {
-  const rows = db.prepare("SELECT owner, record, sources FROM tasks WHERE status='succeeded' AND sources<>'[]' ORDER BY created DESC LIMIT 120").all();
-  for (const row of rows) enqueue(row.owner, row);
-}, 20_000).unref();
+const archiveQueue = db.prepare(`SELECT owner, record, sources, created, archive_errors FROM tasks t
+  WHERE status='succeeded' AND sources<>'[]' AND json_array_length(sources) >
+    (SELECT COUNT(*) FROM images i WHERE i.owner=t.owner AND i.record=t.record) +
+    (SELECT COUNT(*) FROM json_each(t.archive_errors))
+  ORDER BY created DESC`);
+
+function queueArchive() {
+  for (const row of archiveQueue.iterate()) {
+    if (archiveJobs.size >= freshArchiveJobs + 1) break;
+    if (recoveringOldRecord && row.created < Date.now() - sourceLifetime) break;
+    enqueue(row.owner, row);
+  }
+}
+setInterval(queueArchive, 5000).unref();
+
+export function refreshRecordImages(owner, record, images) {
+  const row = findTask.get(owner, record);
+  if (row?.status !== 'succeeded' || !images.length) return;
+  const sources = JSON.parse(row.sources);
+  if (sources.length !== images.length) return;
+  const errors = JSON.parse(row.archive_errors);
+  const positions = new Set(imagePositions.all(owner, record).map(({ position }) => position));
+  for (let position = 0; position < sources.length; position++) {
+    if (positions.has(position) || sources[position] === images[position]) continue;
+    sources[position] = images[position];
+    delete errors[position];
+  }
+  const updated = JSON.stringify(sources);
+  if (updated !== row.sources) {
+    db.prepare('UPDATE tasks SET sources=?, archive_errors=? WHERE owner=? AND record=?')
+      .run(updated, JSON.stringify(errors), owner, record);
+  }
+  retryAfter.delete(owner + record);
+  enqueue(owner, findTask.get(owner, record));
+}
 
 export function history(owner, before, record) {
   const rows = db.prepare('SELECT record, created FROM tasks WHERE owner=? AND (created, record)<(?, ?) ORDER BY created DESC, record DESC LIMIT 61').all(owner, before, record);

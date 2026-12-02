@@ -129,6 +129,8 @@ body:has(#studio-view:not([hidden])) .app-window { min-height: 0; }
 .thumbnail { position: relative; display: block; width: 100%; aspect-ratio: 4 / 5; padding: 0; border: 0; border-radius: 0; background: #edf0ed; }
 .thumbnail:focus-visible { outline-offset: -3px; }
 .thumbnail img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.image-status { position: absolute; inset: 42px 8px 52px; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
+.retry-image { position: absolute; bottom: 8px; left: 8px; min-height: 36px; padding: 0 9px; font-size: 12px; background: #fafcf8e8; }
 .zoom { position: absolute; top: 8px; right: 8px; display: grid; place-items: center; min-width: 30px; height: 30px; border-radius: 8px; background: #fafcf8e8; color: var(--accent-dark); font-size: 16px; }
 .gallery .empty-card, .task-placeholder { display: grid; place-content: center; justify-items: center; gap: 8px; aspect-ratio: 4 / 5; text-align: center; color: var(--muted); background: #f4f5eea1; padding: 10px; font-size: 12px; }
 .gallery .empty-card {
@@ -259,6 +261,7 @@ dialog p { color: var(--muted); font-size: 14px; line-height: 1.6; margin-bottom
 #task-details::backdrop { background: #17263b80; }
 .result-stage { display: grid; min-width: 0; min-height: 0; place-items: center; padding: clamp(12px, 3vw, 48px); }
 #preview-image { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+#preview-unavailable { display: grid; justify-items: center; gap: 9px; }
 #preview-loading { margin: 0; padding: 10px 16px; border-radius: 10px; background: var(--panel); }
 .details-panel {
   display: flex;

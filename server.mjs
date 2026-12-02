@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { creditLabel, generationRequest, imageUrl, isTaskId, maxReferenceBytes, maxReferences, models } from './site/models.js';
-import { createRecord, deleteRecords, history, ownerFor, readImage, readRecipe, readRecord, saveRecord } from './archive.mjs';
+import { createRecord, deleteRecords, history, ownerFor, readImage, readRecipe, readRecord, refreshRecordImages, saveRecord } from './archive.mjs';
 
 const port = Number(process.env.PORT || 4317);
 const pagesOrigin = process.env.PAGES_ORIGIN || 'https://vinisdiao1-lang.github.io';
@@ -291,6 +291,7 @@ async function api(request, response, path, search) {
   const owner = ownerFor(key);
   let outbound;
   let record;
+  let recovering = false;
   try {
     const input = await readJson(request, path === 'generate' ? 9 * 1024 * 1024 : 64 * 1024);
     if (path === 'generate') {
@@ -314,7 +315,14 @@ async function api(request, response, path, search) {
         if (input.import === true) createRecord(owner, record, input.id, '查询已有任务', '');
         const existing = readRecord(owner, record);
         if (!existing || existing.id !== input.id) return send(response, 404, { error: '任务已删除或不存在。' });
-        if (existing.status === 'succeeded') return send(response, 200, existing);
+        if (existing.status === 'succeeded') {
+          if (input.recover !== true || existing.images.every((url) => url.startsWith('history-image/'))) {
+            return send(response, 200, existing);
+          }
+          recovering = true;
+        } else if (existing.status === 'pending') {
+          startPolling(owner, record, existing.id, key);
+        }
       }
       outbound = { path: '/v1/tasks/batch-get', body: { ids: [input.id] } };
     }
@@ -331,6 +339,12 @@ async function api(request, response, path, search) {
       redirect: 'error',
     });
     const data = await upstreamResponse.json().catch(() => null);
+    if (recovering) {
+      const task = upstreamResponse.ok && data?.items?.find((item) => item.id === outbound.body.ids[0]);
+      if (successStatuses.includes(task?.status)) refreshRecordImages(owner, record, resultImages(task));
+      const row = readRecord(owner, record);
+      return row ? send(response, 200, row) : send(response, 404, { error: '任务已删除或不存在。' });
+    }
     if (!upstreamResponse.ok) {
       const status = upstreamResponse.status;
       const error = providerMessage(data, '生图服务返回 HTTP ' + status + '。', key);
@@ -356,7 +370,7 @@ async function api(request, response, path, search) {
       const images = resultImages(data);
       if (images.length) {
         if (record) saveRecord(owner, record, { id: isTaskId(id) ? id : null, status: 'succeeded', images });
-        return send(response, 200, { status: 'succeeded', images });
+        return send(response, 200, record ? readRecord(owner, record) : { status: 'succeeded', images });
       }
       if (!isTaskId(id)) return send(response, 502, { error: '未收到可识别的任务 ID。请先核对任务记录，避免重复生成。' });
       return send(response, 200, { id, status: 'pending' });
@@ -368,6 +382,8 @@ async function api(request, response, path, search) {
     const images = resultImages(task);
     if (record && successStatuses.includes(task.status) && images.length) {
       saveRecord(owner, record, { id, status: 'succeeded', images });
+      const row = readRecord(owner, record);
+      if (row) return send(response, 200, row);
     } else if (record && terminalStatuses.includes(task.status)) {
       saveRecord(owner, record, { status: 'failed', error: providerMessage(task, '任务未完成。', key) });
     }
@@ -379,6 +395,10 @@ async function api(request, response, path, search) {
       error: task.error ? providerMessage(task, '服务未返回任务失败原因。', key) : undefined,
     });
   } catch {
+    if (recovering) {
+      const row = readRecord(owner, record);
+      if (row) return send(response, 200, row);
+    }
     return send(response, 502, { error: path === 'generate'
       ? '提交结果暂时无法确认。请先核对任务记录，避免重复生成。'
       : '暂时无法连接生图服务。可以继续查询这条任务。' });

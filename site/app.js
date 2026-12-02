@@ -20,6 +20,11 @@ let historyLoading = false;
 const emptyGallery = document.querySelector('[data-placeholder]');
 const imageLoaders = new WeakMap();
 const imageTargets = new WeakMap();
+const imageMessages = {
+  missing: '原图链接已失效',
+  size: '原图超出留存大小上限',
+  format: '原图格式暂无法读取',
+};
 const imageObserver = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
@@ -261,6 +266,7 @@ function setPreviewSize(value) {
 
 function updateDetails() {
   const { task, image } = activeDetails;
+  const target = imageTargets.get(image.closest('.image-preview'));
   const [model, ratio] = task.settings.split(' · ');
   $('details-model').textContent = model || '未记录';
   $('details-ratio').textContent = ratio || '未记录';
@@ -268,12 +274,14 @@ function updateDetails() {
   const status = $('details-status');
   status.textContent = task.status.textContent;
   status.hidden = !status.textContent;
-  const source = image.getAttribute('src');
+  const source = !image.hidden && image.getAttribute('src');
   const preview = $('preview-image');
   preview.alt = image.alt;
   preview.hidden = !source;
-  $('preview-loading').hidden = Boolean(source);
-  $('preview-loading').textContent = image.dataset.readFailed ? '图片读取失败。' : '正在读取图片…';
+  $('preview-unavailable').hidden = Boolean(source);
+  $('preview-loading').textContent = target.message;
+  $('preview-retry').hidden = !target.failed && !target.retrying;
+  $('preview-retry').disabled = target.retrying;
   if (!source) preview.removeAttribute('src');
   else if (preview.getAttribute('src') !== source) preview.src = source;
   const original = $('details-original');
@@ -310,7 +318,7 @@ async function readResultImage(url, currentKey) {
   const response = await fetch(archived ? apiBase + url : url, {
     ...(archived && { headers: { Authorization: 'Bearer ' + currentKey } }),
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(12000),
+    signal: AbortSignal.timeout(archived ? 45000 : 12000),
   });
   if (!response.ok) throw new Error('Image unavailable');
   return response.blob();
@@ -563,7 +571,8 @@ function removeTaskCards(task) {
   task.removed = true;
   if (activeDetails?.task === task) taskDetails.close();
   for (const card of task.cards) {
-    for (const image of card.querySelectorAll('img')) imageObserver.unobserve(image);
+    const thumbnail = card.querySelector('.thumbnail');
+    if (thumbnail) imageObserver.unobserve(thumbnail);
     card.remove();
   }
   for (const url of task.blobs) URL.revokeObjectURL(url);
@@ -594,7 +603,7 @@ async function loadHistory(currentKey, more = false) {
       task.persisted = true;
       task.repeatable = row.repeatable;
       task.prompt = row.prompt === '查询已有任务' && !row.repeatable ? '' : row.prompt;
-      if (row.images.length) showImages(task, row.images, currentKey, row.saving);
+      if (row.images.length) showImages(task, row, currentKey);
       else if (row.status === 'pending' && row.id) runPoll(task, currentKey);
       else setStatus(task, row.status === 'failed' ? '任务结束' : '提交未确认', row.error || '暂无任务回执。');
     }
@@ -642,19 +651,21 @@ async function callApi(path, payload, currentKey) {
   return data;
 }
 
-function imageCardParts(task, url, index, currentKey) {
+function imageCardParts(task, index, currentKey) {
   const thumbnail = document.createElement('button');
   thumbnail.type = 'button';
   thumbnail.className = 'thumbnail';
   thumbnail.setAttribute('aria-label', '查看生成详情 ' + (index + 1));
   const image = new Image();
   image.alt = '生成结果 ' + (index + 1);
-  image.loading = 'lazy';
+  image.hidden = true;
   image.referrerPolicy = 'no-referrer';
-  const archived = url.startsWith('history-image/');
-  if (!archived) image.src = url;
+  const status = document.createElement('span');
+  status.className = 'image-status';
+  status.setAttribute('role', 'status');
+  status.textContent = '正在读取图片…';
   const download = $('download-icon-template').content.firstElementChild.cloneNode(true);
-  download.disabled = archived;
+  download.disabled = true;
   download.addEventListener('click', async () => {
     download.disabled = true;
     $('history-note').textContent = '';
@@ -670,31 +681,102 @@ function imageCardParts(task, url, index, currentKey) {
   zoom.className = 'zoom';
   zoom.setAttribute('aria-hidden', 'true');
   zoom.textContent = '↗';
-  thumbnail.append(image, zoom);
+  thumbnail.append(image, status, zoom);
   thumbnail.addEventListener('click', () => showTaskDetails(task, image, index));
-  if (archived) {
-    imageLoaders.set(image, () => fetch(apiBase + url, {
-      headers: { Authorization: 'Bearer ' + currentKey },
-      signal: AbortSignal.timeout(18000),
-    }).then((response) => {
-      if (!response.ok) throw new Error('Image unavailable');
-      return response.blob();
-    }).then((blob) => {
-      if (task.removed) return;
-      const objectUrl = URL.createObjectURL(blob);
-      task.blobs.add(objectUrl);
-      image.src = objectUrl;
-      download.disabled = false;
-      if (activeDetails?.image === image) updateDetails();
-    }).catch(() => {
-      image.dataset.readFailed = 'true';
-      if (activeDetails?.image === image) updateDetails();
-    }));
-    imageObserver.observe(image);
-  }
   const preview = document.createElement('div');
   preview.className = 'image-preview';
-  const target = { task, url, image };
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'retry-image';
+  retry.textContent = '重新读取';
+  retry.hidden = true;
+  const target = { task, image, message: status.textContent };
+  let visible = false;
+  let version = 0;
+
+  function showState(message, failed = false) {
+    target.message = message;
+    target.failed = failed;
+    status.textContent = message;
+    status.hidden = !image.hidden;
+    retry.hidden = (!failed && !target.retrying) || !image.hidden;
+    retry.disabled = target.retrying;
+    if (activeDetails?.image === image) updateDetails();
+  }
+
+  async function loadImage() {
+    const { url, error } = target;
+    const load = ++version;
+    if (error) {
+      if (image.hidden) showState(imageMessages[error] || '图片暂时无法读取', true);
+      return;
+    }
+    showState('正在读取图片…');
+    const archived = url.startsWith('history-image/');
+    let objectUrl;
+    let timeout;
+    try {
+      const source = archived ? (objectUrl = URL.createObjectURL(await readResultImage(url, currentKey))) : url;
+      const decoded = new Image();
+      decoded.referrerPolicy = 'no-referrer';
+      decoded.src = source;
+      await Promise.race([decoded.decode(), new Promise((_, reject) => {
+        timeout = setTimeout(() => {
+          decoded.removeAttribute('src');
+          reject(new Error('Image decode timed out'));
+        }, 12000);
+      })]);
+      if (task.removed || key !== currentKey || load !== version) return;
+      const previous = image.getAttribute('src');
+      if (task.blobs.delete(previous)) URL.revokeObjectURL(previous);
+      if (objectUrl) task.blobs.add(objectUrl);
+      image.src = source;
+      image.hidden = false;
+      download.disabled = false;
+      showState('');
+    } catch {
+      if (!task.removed && load === version && image.hidden) showState('图片暂时无法读取', true);
+    } finally {
+      clearTimeout(timeout);
+      if (objectUrl && !task.blobs.has(objectUrl)) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  target.update = (url, error) => {
+    if (target.url === url && target.error === error) return;
+    target.url = url;
+    target.error = error;
+    if (visible && !target.retrying) void loadImage();
+  };
+  target.retry = async () => {
+    if (target.retrying || task.removed || currentKey !== key) return;
+    target.retrying = true;
+    showState('正在检查原图…');
+    try {
+      if (task.persisted && !target.url.startsWith('history-image/')) {
+        const row = task.id
+          ? await callApi('task', { id: task.id, record: task.record, recover: true }, currentKey)
+          : await historyRequest('history-record?record=' + task.record, currentKey);
+        if (task.removed || currentKey !== key) return;
+        syncArchive(task, row, currentKey);
+      }
+    } catch {
+      // The last known source can still be retried if the status request fails.
+    } finally {
+      target.retrying = false;
+    }
+    if (!task.removed && currentKey === key) {
+      if (task.saving) void checkArchive(task, currentKey);
+      await loadImage();
+    }
+  };
+  imageLoaders.set(thumbnail, () => {
+    visible = true;
+    void loadImage();
+    if (task.saving) void checkArchive(task, currentKey);
+  });
+  imageObserver.observe(thumbnail);
+  retry.addEventListener('click', () => void target.retry());
   imageTargets.set(preview, target);
   const more = document.createElement('button');
   more.type = 'button';
@@ -709,8 +791,8 @@ function imageCardParts(task, url, index, currentKey) {
   const tools = document.createElement('div');
   tools.className = 'card-actions';
   tools.append(more, download);
-  preview.append(thumbnail, tools);
-  return { preview, image, openMenu };
+  preview.append(thumbnail, retry, tools);
+  return { preview, target, openMenu };
 }
 
 function openTaskMenu(target, x, y) {
@@ -723,6 +805,9 @@ function openTaskMenu(target, x, y) {
   for (const name of ['copy', 'push']) {
     taskMenu.querySelector('[data-task-action=' + name + ']').disabled = !task.prompt;
   }
+  for (const name of ['copy-image', 'reference']) {
+    taskMenu.querySelector('[data-task-action=' + name + ']').disabled = target.image.hidden;
+  }
   taskMenu.style.left = '0px';
   taskMenu.style.top = '0px';
   if (!taskMenu.matches(':popover-open')) taskMenu.showPopover();
@@ -732,7 +817,7 @@ function openTaskMenu(target, x, y) {
 }
 
 async function useTaskAction(action, target) {
-  const { task, url } = target;
+  const { task } = target;
   const currentKey = key;
   if (task.removed || !currentKey) return;
   $('history-note').textContent = '';
@@ -772,29 +857,27 @@ async function useTaskAction(action, target) {
       $('reference-note').textContent = '参考图最多 6 张，含图片链接。';
       return;
     }
-    const blob = await readResultImage(url, currentKey);
+    const blob = await readResultImage(target.image.getAttribute('src'), currentKey);
     if (currentKey === key && !task.removed) await addReferenceFiles([new File([blob], '任务图片', { type: blob.type })]);
   } catch {
     $('reference-note').textContent = '图片暂时无法读取，请等原图留存后再试。';
   }
 }
 
-function showImages(task, urls, currentKey, saving = false) {
+function showImages(task, row, currentKey) {
   if (task.removed || task.completed) return;
-  setStatus(task, '已生成', saving ? '正在留存原图…' : '');
+  if (row.id) task.id = row.id;
   task.completed = true;
+  task.results = [];
   let previous = task.node;
-  urls.forEach((url, index) => {
-    const { preview, image, openMenu } = imageCardParts(task, url, index, currentKey);
+  row.images.forEach((_, index) => {
+    const { preview, target, openMenu } = imageCardParts(task, index, currentKey);
+    task.results.push(target);
     const card = index === 0 ? task.node : document.createElement('article');
     card.oncontextmenu = (event) => {
       event.preventDefault();
       openMenu(event.clientX, event.clientY);
     };
-    if (activeDetails?.task === task && activeDetails.index === index) {
-      activeDetails.image = image;
-      updateDetails();
-    }
     if (index === 0) {
       task.placeholder.replaceWith(preview);
       task.node.querySelector('.task-content').hidden = true;
@@ -806,36 +889,34 @@ function showImages(task, urls, currentKey, saving = false) {
     task.cards.push(card);
     previous = card;
   });
-  if (saving) void checkArchive(task, currentKey);
+  syncArchive(task, row, currentKey);
+}
+
+function syncArchive(task, row, currentKey) {
+  if (task.removed || currentKey !== key || !row.images?.length) return;
+  task.saving = row.saving ?? row.images.some((url) => !url.startsWith('history-image/'));
+  row.images.forEach((url, index) => task.results[index]?.update(url, row.archiveErrors?.[index]));
+  setStatus(task, '已生成', task.saving ? '正在留存原图…' : '');
 }
 
 async function checkArchive(task, currentKey) {
-  for (let attempt = 0; attempt < 12; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-    if (task.removed || key !== currentKey) return;
-    try {
-      const row = await historyRequest('history-record?record=' + task.record, currentKey);
-      if (!row.saving) {
-        if (task.removed) return;
-        for (const card of task.cards.slice(1)) {
-          for (const image of card.querySelectorAll('img')) imageObserver.unobserve(image);
-          card.remove();
-        }
-        const preview = task.node.querySelector('.image-preview');
-        imageObserver.unobserve(preview.querySelector('img'));
-        preview.replaceWith(task.placeholder);
-        task.cards.length = 1;
-        task.completed = false;
-        for (const url of task.blobs) URL.revokeObjectURL(url);
-        task.blobs.clear();
-        showImages(task, row.images, currentKey);
-        return;
+  if (task.checkingArchive) return;
+  task.checkingArchive = true;
+  try {
+    for (const wait of [3000, 5000, 10000, 20000, 30000, 60000]) {
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      if (task.removed || key !== currentKey || !task.saving) return;
+      try {
+        const row = await historyRequest('history-record?record=' + task.record, currentKey);
+        syncArchive(task, row, currentKey);
+      } catch {
+        // Leave the current image in place while the archive is unavailable.
       }
-    } catch {
-      // Retain the visible result while the server retries the copy.
     }
+    if (!task.removed && task.saving) setStatus(task, '已生成', '原图留存处理中，可重新读取。');
+  } finally {
+    task.checkingArchive = false;
   }
-  if (!task.removed) setStatus(task, '已生成', '原图留存尚未确认，可先下载。');
 }
 
 async function poll(task, currentKey) {
@@ -852,7 +933,7 @@ async function poll(task, currentKey) {
       return;
     }
     if (data.images?.length && successStatuses.includes(data.status)) {
-      showImages(task, data.images, currentKey, data.saving ?? true);
+      showImages(task, data, currentKey);
       return;
     }
     if (failureStatuses.includes(data.status) || successStatuses.includes(data.status)) {
@@ -889,7 +970,7 @@ async function submit(input, currentKey) {
     task.persisted = true;
     if (currentKey === key) refreshBalance();
     if (isTaskId(data.id)) task.id = data.id;
-    if (data.images?.length) showImages(task, data.images, currentKey, data.saving ?? true);
+    if (data.images?.length) showImages(task, data, currentKey);
     else if (task.id) await poll(task, currentKey);
     else setStatus(task, '提交未确认', '未收到任务 ID。请先核对任务记录，避免重复生成。');
   } catch (error) {
@@ -937,7 +1018,7 @@ document.addEventListener('keydown', (event) => {
       editor.closest?.('#gallery .image-preview');
   }
   const target = imageTargets.get(preview);
-  if (!target) return;
+  if (!target || target.image.hidden) return;
   event.preventDefault();
   void copyResultImage(target);
 });
@@ -978,6 +1059,10 @@ $('delete-dialog').addEventListener('close', async () => {
   }
 });
 $('close-details').addEventListener('click', () => taskDetails.close());
+$('preview-retry').addEventListener('click', () => {
+  const preview = activeDetails?.image.closest('.image-preview');
+  void imageTargets.get(preview)?.retry();
+});
 taskDetails.addEventListener('click', (event) => {
   if (event.target.classList.contains('result-stage')) taskDetails.close();
 });
