@@ -12,9 +12,10 @@ Key 保存在当前浏览器，可在设置中更换或清除。创作记录和�
 
 ## 本地运行
 
-使用 Node.js 22 或更高版本。项目没有第三方 npm 依赖。
+使用 Node.js 22 或更高版本。Sharp 用于后台生成 WebP 缩略图。
 
 ```sh
+npm ci
 npm run check
 npm start
 ```
@@ -25,6 +26,26 @@ npm start
 
 腾讯云发布时，将 `site/` 发布为 `/var/www/mobile-image-studio/` 下的新版本目录，并将 `current` 链接切到该版本。Nginx 通过 `deploy/mobile-image-api.conf` 里的路径提供页面和同域 API。仅修改前端时，无需重启 API 服务。
 
-修改 API 时，在腾讯云同步 `server.mjs`、`archive.mjs`、`package.json` 和 `site/models.js` 到 `/home/ubuntu/mobile-image-studio/`，然后重启 `mobile-image-studio.service`。历史记录数据库位于该目录下的 `.studio-data/`，发布时应保留。代理监听本地 4317 端口，由 `new.linlangai88.cn` 的 `/mobile-image-api/` 路由提供 HTTPS。
+修改 API 时，在腾讯云同步 `server.mjs`、`archive.mjs`、`previews.mjs`、`scripts/`、依赖清单和 `site/models.js` 到 `/home/ubuntu/mobile-image-studio/`。运行 `npm ci --omit=dev` 后重启 `mobile-image-studio.service`。数据库位于该目录下的 `.studio-data/`。代理监听本地 4317 端口，由 `new.linlangai88.cn` 的 `/mobile-image-api/` 路由提供 HTTPS。
+
+## 图片留存
+
+列表每页加载 16 条记录，按设备像素密度选择 384、640 或 960 像素 WebP。点击大图、下载、复制图片和添加参考图时使用原图。原图仍保存在 SQLite，WebP 是可重新生成的文件。
+
+在本地对 SQLite 快照提前生成 WebP。
+
+```sh
+node scripts/prepare-previews.mjs archive /path/to/archive.sqlite /path/to/webp
+```
+
+`STUDIO_PREVIEW_DIR` 配置缩略图目录。本地默认使用 `.studio-data/previews`。生产环境用 `STUDIO_PREVIEW_ACCEL=1` 将已鉴权的文件请求交给 Nginx 的 `/_studio-previews/` 内部位置。该位置可指向本地目录或以后配置的私有媒体源站。更换媒体源时保留 API 的账户校验，并在服务器端管理源站凭据。
+
+在腾讯云创建缩略图目录时，属主使用应用账户，属组使用 Nginx 工作进程的组，并设置 setgid 让新文件继承该组。
+
+```sh
+sudo install -d -o ubuntu -g www-data -m 2750 /var/lib/mobile-image-studio/previews
+```
+
+迁入已有的缩略图后，以 root 保证子目录的属组为 `www-data`、目录权限为 `2750`、WebP 文件权限为 `640`。
 
 推送 `main` 后，GitHub Actions 将 `site/` 发布到 GitHub Pages。浏览器按域名保存 Key，切换域名时需重新设置一次。

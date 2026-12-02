@@ -5,6 +5,7 @@ import { request } from 'node:https';
 import { BlockList } from 'node:net';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { queuePreview, removePreviews } from './previews.mjs';
 
 const root = resolve(process.env.STUDIO_DATA_DIR || '.studio-data');
 mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -41,6 +42,9 @@ const findTask = db.prepare('SELECT record, provider, prompt, settings, status, 
 const insertTask = db.prepare('INSERT OR IGNORE INTO tasks (owner, record, provider, prompt, settings, status, created, recipe) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
 const updateTask = db.prepare('UPDATE tasks SET provider = coalesce(?, provider), status = ?, sources = ?, error = ? WHERE owner = ? AND record = ?');
 const imagePositions = db.prepare('SELECT position FROM images WHERE owner = ? AND record = ? ORDER BY position');
+const savedOriginal = db.prepare('SELECT mime, bytes FROM images WHERE owner=? AND record=? AND position=?');
+const originalExists = db.prepare('SELECT 1 FROM images WHERE owner=? AND record=? AND position=?');
+const historyPageSize = 16;
 const archiveJobs = new Set();
 const retryAfter = new Map();
 const sourceLifetime = 3 * 60 * 60 * 1000;
@@ -162,7 +166,9 @@ function enqueue(owner, row) {
           const image = await copyImage(url, old);
           if (!findTask.get(owner, row.record)) return;
           if (storageBytes.get().bytes + image.bytes.length > maxStorage) throw new Error('Image storage is full');
-          db.prepare('INSERT OR IGNORE INTO images VALUES (?, ?, ?, ?, ?)').run(owner, row.record, position, image.mime, image.bytes);
+          const saved = db.prepare('INSERT OR IGNORE INTO images VALUES (?, ?, ?, ?, ?)')
+            .run(owner, row.record, position, image.mime, image.bytes);
+          if (saved.changes) queuePreview(owner, row.record, position);
         } catch (error) {
           if (error instanceof ArchiveError) errors[position] = error.code;
           else retry = true;
@@ -241,9 +247,10 @@ export function refreshRecordImages(owner, record, images) {
 }
 
 export function history(owner, before, record) {
-  const rows = db.prepare('SELECT record, created FROM tasks WHERE owner=? AND (created, record)<(?, ?) ORDER BY created DESC, record DESC LIMIT 61').all(owner, before, record);
-  const page = rows.slice(0, 60);
-  return { tasks: page.map(({ record }) => readRecord(owner, record)), next: rows.length > 60 ? page.at(-1) : null };
+  const rows = db.prepare('SELECT record, created FROM tasks WHERE owner=? AND (created, record)<(?, ?) ORDER BY created DESC, record DESC LIMIT ?')
+    .all(owner, before, record, historyPageSize + 1);
+  const page = rows.slice(0, historyPageSize);
+  return { tasks: page.map(({ record }) => readRecord(owner, record)), next: rows.length > historyPageSize ? page.at(-1) : null };
 }
 
 export function createRecord(owner, record, provider, prompt, settings, recipe = null) {
@@ -272,8 +279,13 @@ export function deleteRecords(owner, records) {
     throw error;
   }
   db.exec('PRAGMA incremental_vacuum(128)');
+  for (const record of records) void removePreviews(owner, record).catch(() => {});
 }
 
-export function readImage(owner, record, position) {
-  return db.prepare('SELECT mime, bytes FROM images WHERE owner=? AND record=? AND position=?').get(owner, record, position);
+export function readImage(owner, record, position, existsOnly = false) {
+  return (existsOnly ? originalExists : savedOriginal).get(owner, record, position);
+}
+
+export function archivedImages() {
+  return db.prepare('SELECT i.owner, i.record, i.position FROM images i JOIN tasks t USING(owner, record) ORDER BY t.created, i.position').all();
 }

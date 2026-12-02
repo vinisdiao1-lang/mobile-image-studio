@@ -7,9 +7,7 @@ const keyStorage = 'mobile-image-studio.api-key';
 const $ = (id) => document.getElementById(id);
 let key = '';
 let afterKey;
-let dashboardFrame;
-let dashboardChannel;
-let dashboardTimer;
+let dashboard;
 let balanceRequest;
 let lastBalance;
 const pointFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 });
@@ -17,6 +15,8 @@ const tasks = [];
 let managingTasks = false;
 let nextHistory;
 let historyLoading = false;
+let historyController;
+let resizePreviewsTimer;
 const emptyGallery = document.querySelector('[data-placeholder]');
 const imageLoaders = new WeakMap();
 const imageTargets = new WeakMap();
@@ -31,7 +31,7 @@ const imageObserver = new IntersectionObserver((entries) => {
     imageObserver.unobserve(entry.target);
     imageLoaders.get(entry.target)?.();
   }
-}, { rootMargin: '200px' });
+}, { root: $('gallery') });
 const qualityLabels = { low: '低', medium: '中', high: '高', xhigh: '超高', max: '最高' };
 const successStatuses = ['succeeded', 'completed', 'success'];
 const failureStatuses = ['failed', 'not_found', 'uncertain', 'canceled', 'cancelled'];
@@ -86,6 +86,7 @@ function setKey(value, persist = true) {
     for (const task of tasks) removeTaskCards(task);
     tasks.length = 0;
     nextHistory = undefined;
+    historyController?.abort();
     historyLoading = false;
     managingTasks = false;
     $('more-tasks').hidden = true;
@@ -102,59 +103,28 @@ function setKey(value, persist = true) {
 }
 
 function closeDashboardFrame() {
-  dashboardChannel?.close();
-  dashboardChannel = undefined;
-  dashboardFrame?.remove();
-  dashboardFrame = undefined;
-  clearTimeout(dashboardTimer);
+  dashboard?.close?.();
+  dashboard = undefined;
 }
 
-function openDashboardFrame() {
-  if (!key || dashboardFrame) return;
-  const boardOrigin = 'https://task.imagesave.cn';
-  // The board accepts its desktop client's protocol from an opaque parent.
-  // The isolated relay passes credentials only to the board's exact HTTPS origin.
-  const relay = `<!doctype html><html lang="zh-CN">
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}</style>
-    <iframe title="任务中心"></iframe>
-    <script>
-      const boardOrigin = ${JSON.stringify(boardOrigin)};
-      const board = document.querySelector('iframe');
-      const channel = new MessageChannel();
-      let apiKey, requested = false;
-      function authenticate() {
-        if (!requested || !apiKey) return;
-        board.contentWindow.postMessage({source:'aiwork-client',type:'auth-response',version:1,apiKey},boardOrigin);
-        channel.port1.postMessage('board-connected');
-      }
-      channel.port1.onmessage = ({data}) => {
-        if (typeof data !== 'string') return;
-        apiKey = data;
-        authenticate();
-      };
-      window.addEventListener('message', (event) => {
-        const data = event.data;
-        if (event.origin !== boardOrigin || event.source !== board.contentWindow ||
-            data?.source !== 'task-dashboard' || data.type !== 'auth-request' || data.version !== 1) return;
-        requested = true;
-        authenticate();
-      });
-      window.parent.postMessage('dashboard-channel', ${JSON.stringify(location.origin)}, [channel.port2]);
-      board.src = boardOrigin + '/';
-    </script></html>`;
-  dashboardFrame = document.createElement('iframe');
-  dashboardFrame.className = 'dashboard-frame';
-  dashboardFrame.title = '任务看板';
-  dashboardFrame.referrerPolicy = 'no-referrer';
-  dashboardFrame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox');
-  dashboardFrame.src = 'data:text/html;charset=utf-8,' + encodeURIComponent(relay);
-  $('dashboard-status').textContent = '正在加载任务看板…';
-  $('dashboard-frame-host').append(dashboardFrame);
-  dashboardTimer = setTimeout(() => {
-    $('dashboard-status').textContent = '任务看板连接较慢。可切回生图，再打开看板重试。';
-    closeDashboardFrame();
-  }, 18000);
+async function openDashboardFrame() {
+  if (!key || dashboard) return;
+  const loading = {};
+  dashboard = loading;
+  const status = $('dashboard-status');
+  status.textContent = '正在加载任务看板…';
+  try {
+    const { mountDashboard } = await import('./dashboard.js?v=1');
+    if (dashboard !== loading) return;
+    loading.close = mountDashboard(key, (connected) => {
+      if (connected) refreshBalance();
+      else if (dashboard === loading) dashboard = undefined;
+    });
+  } catch {
+    if (dashboard !== loading) return;
+    dashboard = undefined;
+    status.textContent = '暂时无法加载任务看板。可切回生图后重试。';
+  }
 }
 
 function switchView(showDashboard) {
@@ -262,46 +232,85 @@ function setPreviewSize(value) {
   $('preview-percent').textContent = percent + '%';
   $('zoom-out').disabled = percent === 50;
   $('zoom-in').disabled = percent === 150;
+  schedulePreviewResize();
+}
+
+function schedulePreviewResize() {
+  clearTimeout(resizePreviewsTimer);
+  resizePreviewsTimer = setTimeout(() => {
+    const bounds = gallery.getBoundingClientRect();
+    for (const preview of gallery.querySelectorAll('.image-preview')) {
+      const rect = preview.getBoundingClientRect();
+      if (rect.bottom > bounds.top && rect.top < bounds.bottom) imageTargets.get(preview)?.resize();
+    }
+  }, 180);
 }
 
 function updateDetails() {
-  const { task, image } = activeDetails;
-  const target = imageTargets.get(image.closest('.image-preview'));
+  const { task, image, target, original, originalFailed } = activeDetails;
   const [model, ratio] = task.settings.split(' · ');
   $('details-model').textContent = model || '未记录';
   $('details-ratio').textContent = ratio || '未记录';
   $('details-prompt').textContent = task.prompt || '此任务没有保存提示词。';
   const status = $('details-status');
-  status.textContent = task.status.textContent;
+  status.textContent = originalFailed ? '原图暂时无法读取，可点下载重试。' : task.status.textContent;
   status.hidden = !status.textContent;
-  const source = !image.hidden && image.getAttribute('src');
+  const source = original || (!image.hidden && image.getAttribute('src'));
   const preview = $('preview-image');
   preview.alt = image.alt;
   preview.hidden = !source;
   $('preview-unavailable').hidden = Boolean(source);
-  $('preview-loading').textContent = target.message;
+  $('preview-loading').textContent = target.message || '正在读取图片…';
   $('preview-retry').hidden = !target.failed && !target.retrying;
   $('preview-retry').disabled = target.retrying;
   if (!source) preview.removeAttribute('src');
   else if (preview.getAttribute('src') !== source) preview.src = source;
-  const original = $('details-original');
-  if (source) original.href = source;
-  else original.removeAttribute('href');
-  original.hidden = !source;
-  $('details-download').disabled = !source;
+  const originalLink = $('details-original');
+  const originalSource = target.url.startsWith('history-image/') ? original : source;
+  if (originalSource) originalLink.href = originalSource;
+  else originalLink.removeAttribute('href');
+  originalLink.hidden = !originalSource;
+  $('details-download').disabled = !source && !target.url.startsWith('history-image/');
 }
 
-function showTaskDetails(task, image, index) {
-  activeDetails = { task, image, index };
+function releaseDetails() {
+  const details = activeDetails;
+  activeDetails = undefined;
+  if (!details) return;
+  if (details.original) URL.revokeObjectURL(details.original);
+  if (details.target.originalRequest?.finished) details.target.originalRequest = undefined;
+}
+
+async function loadDetailOriginal(details) {
+  const { target } = details;
+  const url = target.url;
+  if (!url.startsWith('history-image/') || details.originalUrl === url) return;
+  details.originalUrl = url;
+  details.originalFailed = false;
+  try {
+    const blob = await originalImage(target, key);
+    if (activeDetails !== details || url !== target.url) return;
+    if (details.original) URL.revokeObjectURL(details.original);
+    details.original = URL.createObjectURL(blob);
+  } catch {
+    if (activeDetails !== details || url !== target.url) return;
+    details.originalFailed = true;
+  }
+  if (activeDetails === details) updateDetails();
+}
+
+function showTaskDetails(target, index) {
+  releaseDetails();
+  const { task, image } = target;
+  activeDetails = { task, image, target, index };
   $('details-download').textContent = '下载';
   updateDetails();
   if (!taskDetails.open) taskDetails.showModal();
+  void loadDetailOriginal(activeDetails);
 }
 
-async function downloadResult({ task, image, index }) {
-  const response = await fetch(image.src, { referrerPolicy: 'no-referrer', signal: AbortSignal.timeout(15000) });
-  if (!response.ok) throw new Error('下载失败');
-  const blob = await response.blob();
+async function downloadResult({ task, target, index }) {
+  const blob = await originalImage(target, key);
   const link = document.createElement('a');
   const objectUrl = URL.createObjectURL(blob);
   const extension = ({ 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif' })[blob.type] || 'png';
@@ -313,20 +322,43 @@ async function downloadResult({ task, image, index }) {
   setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
 }
 
-async function readResultImage(url, currentKey) {
-  const archived = url.startsWith('history-image/');
-  const response = await fetch(archived ? apiBase + url : url, {
-    ...(archived && { headers: { Authorization: 'Bearer ' + currentKey } }),
+async function readResultImage(url, currentKey, controller, priority = 'auto') {
+  const privateImage = url.startsWith('history-image/') || url.startsWith('history-preview/');
+  const timeout = AbortSignal.timeout(url.startsWith('history-image/') ? 45000 : 12000);
+  const response = await fetch(privateImage ? apiBase + url : url, {
+    ...(privateImage && { headers: { Authorization: 'Bearer ' + currentKey } }),
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(archived ? 45000 : 12000),
+    signal: controller ? AbortSignal.any([timeout, controller.signal]) : timeout,
+    priority,
   });
-  if (!response.ok) throw new Error('Image unavailable');
+  if (!response.ok) {
+    const error = new Error('Image unavailable');
+    error.status = response.status;
+    throw error;
+  }
   return response.blob();
 }
 
+function originalImage(target, currentKey) {
+  const url = target.url;
+  if (target.originalRequest?.url === url) return target.originalRequest.promise;
+  const request = { url, controller: new AbortController() };
+  const source = target.previewUsesOriginal ? target.image.src : url;
+  request.promise = readResultImage(source, currentKey, request.controller, 'high').then((blob) => {
+    request.finished = true;
+    if (target.task.removed || key !== currentKey) throw new Error('Image unavailable');
+    if (activeDetails?.target !== target && target.originalRequest === request) target.originalRequest = undefined;
+    return blob;
+  }).catch((error) => {
+    if (target.originalRequest === request) target.originalRequest = undefined;
+    throw error;
+  });
+  target.originalRequest = request;
+  return request.promise;
+}
+
 async function clipboardPng(target) {
-  const source = target.image.getAttribute('src');
-  const blob = await readResultImage(source?.startsWith('blob:') ? source : target.url, key);
+  const blob = await originalImage(target, key);
   if (blob.type === 'image/png') return blob;
   const bitmap = await createImageBitmap(blob);
   const canvas = document.createElement('canvas');
@@ -562,7 +594,7 @@ function addTask(title, settings, record = crypto.randomUUID(), append = false) 
   tasks.push(task);
   if (append) gallery.append(node);
   else gallery.prepend(node);
-  updateTaskCount();
+  if (!append) updateTaskCount();
   if (!append) gallery.scrollTop = 0;
   return task;
 }
@@ -570,6 +602,10 @@ function addTask(title, settings, record = crypto.randomUUID(), append = false) 
 function removeTaskCards(task) {
   task.removed = true;
   if (activeDetails?.task === task) taskDetails.close();
+  for (const result of task.results || []) {
+    result.previewRequest?.abort();
+    result.originalRequest?.controller.abort();
+  }
   for (const card of task.cards) {
     const thumbnail = card.querySelector('.thumbnail');
     if (thumbnail) imageObserver.unobserve(thumbnail);
@@ -578,12 +614,13 @@ function removeTaskCards(task) {
   for (const url of task.blobs) URL.revokeObjectURL(url);
 }
 
-async function historyRequest(path, currentKey, payload) {
+async function historyRequest(path, currentKey, payload, controller) {
+  const timeout = AbortSignal.timeout(18000);
   const response = await fetch(apiBase + path, {
     method: payload ? 'POST' : 'GET',
     headers: { Authorization: 'Bearer ' + currentKey, ...(payload && { 'Content-Type': 'application/json' }) },
     body: payload && JSON.stringify(payload),
-    signal: AbortSignal.timeout(18000),
+    signal: controller ? AbortSignal.any([timeout, controller.signal]) : timeout,
   });
   if (!response.ok) throw new Error('创作记录暂时无法访问。');
   return response.json();
@@ -592,9 +629,11 @@ async function historyRequest(path, currentKey, payload) {
 async function loadHistory(currentKey, more = false) {
   if (historyLoading) return;
   historyLoading = true;
+  const controller = new AbortController();
+  historyController = controller;
   const cursor = more && nextHistory ? '?' + new URLSearchParams({ before: nextHistory.created, record: nextHistory.record }) : '';
   try {
-    const data = await historyRequest('history' + cursor, currentKey);
+    const data = await historyRequest('history' + cursor, currentKey, undefined, controller);
     if (key !== currentKey) return;
     for (const row of data.tasks) {
       if (tasks.some((task) => task.record === row.record)) continue;
@@ -607,13 +646,17 @@ async function loadHistory(currentKey, more = false) {
       else if (row.status === 'pending' && row.id) runPoll(task, currentKey);
       else setStatus(task, row.status === 'failed' ? '任务结束' : '提交未确认', row.error || '暂无任务回执。');
     }
+    updateTaskCount();
     nextHistory = data.next;
     $('more-tasks').hidden = !nextHistory;
     $('history-note').textContent = '';
   } catch {
-    if (key === currentKey) $('history-note').textContent = '暂时无法加载历史记录，刷新页面可重试。';
+    if (!controller.signal.aborted && key === currentKey) $('history-note').textContent = '暂时无法加载历史记录，刷新页面可重试。';
   } finally {
-    if (key === currentKey) historyLoading = false;
+    if (historyController === controller) {
+      historyLoading = false;
+      historyController = undefined;
+    }
   }
 }
 
@@ -670,7 +713,7 @@ function imageCardParts(task, index, currentKey) {
     download.disabled = true;
     $('history-note').textContent = '';
     try {
-      await downloadResult({ task, image, index });
+      await downloadResult({ task, target, index });
     } catch {
       if (!task.removed) $('history-note').textContent = '下载失败，请重试或打开原图保存。';
     } finally {
@@ -682,7 +725,7 @@ function imageCardParts(task, index, currentKey) {
   zoom.setAttribute('aria-hidden', 'true');
   zoom.textContent = '↗';
   thumbnail.append(image, status, zoom);
-  thumbnail.addEventListener('click', () => showTaskDetails(task, image, index));
+  thumbnail.addEventListener('click', () => showTaskDetails(target, index));
   const preview = document.createElement('div');
   preview.className = 'image-preview';
   const retry = document.createElement('button');
@@ -693,6 +736,12 @@ function imageCardParts(task, index, currentKey) {
   const target = { task, image, message: status.textContent };
   let visible = false;
   let version = 0;
+  let renderedWidth = 0;
+
+  function previewWidth() {
+    const pixels = thumbnail.clientWidth * 1.25 * Math.min(devicePixelRatio || 1, 2);
+    return [384, 640, 960].find((width) => width >= pixels) || 960;
+  }
 
   function showState(message, failed = false) {
     target.message = message;
@@ -707,16 +756,33 @@ function imageCardParts(task, index, currentKey) {
   async function loadImage() {
     const { url, error } = target;
     const load = ++version;
+    target.previewRequest?.abort();
     if (error) {
       if (image.hidden) showState(imageMessages[error] || '图片暂时无法读取', true);
       return;
     }
     showState('正在读取图片…');
     const archived = url.startsWith('history-image/');
+    const controller = new AbortController();
+    target.previewRequest = controller;
+    const width = archived ? previewWidth() : 0;
     let objectUrl;
     let timeout;
     try {
-      const source = archived ? (objectUrl = URL.createObjectURL(await readResultImage(url, currentKey))) : url;
+      let usesOriginal = false;
+      if (archived) {
+        const path = url.replace('history-image/', 'history-preview/') + '/' + width;
+        let blob;
+        try {
+          blob = await readResultImage(path, currentKey, controller, 'high');
+        } catch (error) {
+          if (error.status !== 404) throw error;
+          blob = await readResultImage(url, currentKey, controller, 'high');
+          usesOriginal = true;
+        }
+        objectUrl = URL.createObjectURL(blob);
+      }
+      const source = objectUrl || url;
       const decoded = new Image();
       decoded.referrerPolicy = 'no-referrer';
       decoded.src = source;
@@ -730,6 +796,8 @@ function imageCardParts(task, index, currentKey) {
       const previous = image.getAttribute('src');
       if (task.blobs.delete(previous)) URL.revokeObjectURL(previous);
       if (objectUrl) task.blobs.add(objectUrl);
+      renderedWidth = width;
+      target.previewUsesOriginal = usesOriginal;
       image.src = source;
       image.hidden = false;
       download.disabled = false;
@@ -738,6 +806,7 @@ function imageCardParts(task, index, currentKey) {
       if (!task.removed && load === version && image.hidden) showState('图片暂时无法读取', true);
     } finally {
       clearTimeout(timeout);
+      if (target.previewRequest === controller) target.previewRequest = undefined;
       if (objectUrl && !task.blobs.has(objectUrl)) URL.revokeObjectURL(objectUrl);
     }
   }
@@ -746,7 +815,12 @@ function imageCardParts(task, index, currentKey) {
     if (target.url === url && target.error === error) return;
     target.url = url;
     target.error = error;
+    target.previewUsesOriginal = false;
+    if (activeDetails?.target === target) void loadDetailOriginal(activeDetails);
     if (visible && !target.retrying) void loadImage();
+  };
+  target.resize = () => {
+    if (visible && !image.hidden && !target.previewRequest && renderedWidth && previewWidth() > renderedWidth) void loadImage();
   };
   target.retry = async () => {
     if (target.retrying || task.removed || currentKey !== key) return;
@@ -857,7 +931,7 @@ async function useTaskAction(action, target) {
       $('reference-note').textContent = '参考图最多 6 张，含图片链接。';
       return;
     }
-    const blob = await readResultImage(target.image.getAttribute('src'), currentKey);
+    const blob = await originalImage(target, currentKey);
     if (currentKey === key && !task.removed) await addReferenceFiles([new File([blob], '任务图片', { type: blob.type })]);
   } catch {
     $('reference-note').textContent = '图片暂时无法读取，请等原图留存后再试。';
@@ -987,6 +1061,7 @@ syncModel();
 syncPrompt();
 setPreviewSize(100);
 $('preview-size').addEventListener('input', (event) => setPreviewSize(Number(event.target.value)));
+window.addEventListener('resize', schedulePreviewResize);
 $('zoom-out').addEventListener('click', () => setPreviewSize(Number($('preview-size').value) - 10));
 $('zoom-in').addEventListener('click', () => setPreviewSize(Number($('preview-size').value) + 10));
 $('toggle-composer').addEventListener('click', () => toggleComposer($('composer-panel').hidden));
@@ -1068,7 +1143,7 @@ taskDetails.addEventListener('click', (event) => {
 });
 taskDetails.addEventListener('close', () => {
   if (taskDetails.open) return;
-  activeDetails = undefined;
+  releaseDetails();
   $('preview-image').removeAttribute('src');
 });
 $('details-download').addEventListener('click', async (event) => {
@@ -1136,19 +1211,6 @@ document.addEventListener('drop', (event) => {
 $('open-key').addEventListener('click', () => openKey());
 $('show-studio').addEventListener('click', () => switchView(false));
 $('show-dashboard').addEventListener('click', () => switchView(true));
-window.addEventListener('message', (event) => {
-  if (!dashboardFrame || dashboardChannel || event.source !== dashboardFrame.contentWindow ||
-      event.origin !== 'null' || event.data !== 'dashboard-channel' || event.ports.length !== 1) return;
-  const port = event.ports[0];
-  dashboardChannel = port;
-  port.onmessage = ({ data }) => {
-    if (dashboardChannel !== port || data !== 'board-connected') return;
-    clearTimeout(dashboardTimer);
-    $('dashboard-status').textContent = '';
-    refreshBalance();
-  };
-  port.postMessage(key);
-});
 window.addEventListener('storage', (event) => {
   if (event.storageArea !== localStorage || (event.key !== keyStorage && event.key !== null)) return;
   setKey(event.newValue || '', false);

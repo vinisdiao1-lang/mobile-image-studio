@@ -1,9 +1,11 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { creditLabel, generationRequest, imageUrl, isTaskId, maxReferenceBytes, maxReferences, models } from './site/models.js';
-import { createRecord, deleteRecords, history, ownerFor, readImage, readRecipe, readRecord, refreshRecordImages, saveRecord } from './archive.mjs';
+import { archivedImages, createRecord, deleteRecords, history, ownerFor, readImage, readRecipe, readRecord, refreshRecordImages, saveRecord } from './archive.mjs';
+import { previewFile, previewRoot, previewWidths, startPreviewWorker } from './previews.mjs';
 
 const port = Number(process.env.PORT || 4317);
 const pagesOrigin = process.env.PAGES_ORIGIN || 'https://vinisdiao1-lang.github.io';
@@ -36,6 +38,7 @@ const assets = new Map([
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
   ['/models.js', ['models.js', 'text/javascript; charset=utf-8']],
+  ['/dashboard.js', ['dashboard.js', 'text/javascript; charset=utf-8']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
   ['/password-elephant.jpg', ['password-elephant.jpg', 'image/jpeg']],
   ['/glass-workspace.webp', ['glass-workspace.webp', 'image/webp']],
@@ -216,6 +219,34 @@ async function archiveApi(request, response, path, key, search) {
       ? send(response, 200, recipe)
       : send(response, 404, { error: '此任务没有保存原始生成参数。' });
   }
+  if (path.startsWith('history-preview/')) {
+    const match = path.match(/^history-preview\/([a-f0-9-]{36})\/(\d{1,2})\/(\d{3})$/);
+    const width = Number(match?.[3]);
+    if (!match || !previewWidths.includes(width) || !readImage(owner, match[1], Number(match[2]), true)) {
+      return send(response, 404, { error: '图片已删除或不存在。' });
+    }
+    const file = previewFile(owner, match[1], Number(match[2]), width);
+    const absolute = resolve(previewRoot, file);
+    const info = await stat(absolute).catch(() => null);
+    if (!info?.isFile()) return send(response, 404, { error: '缩略图暂未生成。' });
+    response.setHeader('Vary', 'Origin, Authorization');
+    if (process.env.STUDIO_PREVIEW_ACCEL === '1') {
+      response.removeHeader('Access-Control-Allow-Origin');
+      response.removeHeader('Vary');
+      response.writeHead(200, { 'X-Accel-Redirect': '/_studio-previews/' + file });
+      return response.end();
+    }
+    const etag = '"' + info.size.toString(16) + '-' + Math.trunc(info.mtimeMs).toString(16) + '"';
+    response.setHeader('Cache-Control', 'private, no-cache');
+    response.setHeader('ETag', etag);
+    if (request.headers['if-none-match'] === etag) {
+      response.writeHead(304);
+      return response.end();
+    }
+    const bytes = await readFile(absolute);
+    response.writeHead(200, { 'Content-Type': 'image/webp', 'Content-Length': bytes.length, 'X-Content-Type-Options': 'nosniff' });
+    return response.end(bytes);
+  }
   const match = path.match(/^history-image\/([a-f0-9-]{36})\/(\d{1,2})$/);
   const image = match && readImage(owner, match[1], Number(match[2]));
   if (!image) return send(response, 404, { error: '图片已删除或不存在。' });
@@ -268,7 +299,8 @@ async function api(request, response, path, search) {
     response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   }
   if (request.method === 'GET' && path === 'health') return send(response, 200, { status: 'ok' });
-  const isArchive = ['history', 'history-record', 'history-delete', 'history-recipe'].includes(path) || path.startsWith('history-image/');
+  const isArchive = ['history', 'history-record', 'history-delete', 'history-recipe'].includes(path) ||
+    path.startsWith('history-image/') || path.startsWith('history-preview/');
   if (!isArchive && !['generate', 'task', 'balance'].includes(path)) return send(response, 404, { error: '接口不存在。' });
   if (request.method === 'OPTIONS') {
     response.writeHead(204);
@@ -404,6 +436,8 @@ async function api(request, response, path, search) {
       : '暂时无法连接生图服务。可以继续查询这条任务。' });
   }
 }
+
+startPreviewWorker(readImage, archivedImages());
 
 createServer(async (request, response) => {
   const { pathname: path, searchParams } = new URL(request.url, 'http://localhost');

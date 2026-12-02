@@ -2,9 +2,14 @@
   "name": "mobile-image-studio",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check archive.mjs && node --check site/app.js && node --check site/models.js"
+    "check": "node --check server.mjs && node --check archive.mjs && node --check previews.mjs && node --check scripts/prepare-previews.mjs && node --check site/app.js && node --check site/dashboard.js && node --check site/models.js"
+  },
+  "dependencies": {
+    "sharp": "0.35.6"
   }
 }
